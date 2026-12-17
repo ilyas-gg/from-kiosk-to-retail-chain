@@ -1,5 +1,6 @@
 from decimal import Decimal
 from typing import Any
+import json
 import uuid
 from fastapi import APIRouter, HTTPException, Query
 import psycopg
@@ -22,7 +23,10 @@ from app.services.ledger_service import (
     reconcile_ledger,
     record_operation,
 )
-from app.services.simulation_service import simulate_days
+from app.services.simulation_service import is_product_available_for_stage, simulate_days
+from app.services.trade_service import TradeError, purchase_goods, sell_goods
+
+ALLOWED_OP_TYPES = {"OPENING", "PURCHASE", "AUTO_PURCHASE", "SALE", "WITHDRAWAL", "UPGRADE"}
 
 router = APIRouter(prefix="/api", tags=["game"])
 
@@ -58,12 +62,97 @@ STAGE_REQUIREMENTS: dict[str, dict[str, Any]] = {
 }
 
 
+def stock_lines_from_snapshot(snapshot: Any, names: dict[str, str]) -> list[dict[str, Any]]:
+    if isinstance(snapshot, str):
+        snapshot = json.loads(snapshot)
+    if not isinstance(snapshot, dict):
+        return []
+    before = snapshot.get("stock_before") or {}
+    after = snapshot.get("stock_after") or {}
+    lines: list[dict[str, Any]] = []
+    for product_id in sorted(set(before) | set(after)):
+        before_qty = int(before.get(product_id, 0))
+        after_qty = int(after.get(product_id, 0))
+        if before_qty == after_qty:
+            continue
+        lines.append(
+            {
+                "product_id": product_id,
+                "product_name": names.get(product_id, product_id),
+                "before": before_qty,
+                "after": after_qty,
+            }
+        )
+    return lines
+
+
+def operation_filter_sql(
+    session_id: int,
+    *,
+    store_id: str | None,
+    op_type: str | None,
+    search: str | None,
+    day_from: int | None,
+    day_to: int | None,
+) -> tuple[str, dict[str, Any]]:
+    clauses = ["o.session_id = %(session_id)s"]
+    params: dict[str, Any] = {"session_id": session_id}
+    if store_id:
+        clauses.append("o.store_id = %(store_id)s")
+        params["store_id"] = store_id
+    if op_type:
+        clauses.append("o.op_type = %(op_type)s")
+        params["op_type"] = op_type
+    if day_from is not None:
+        clauses.append("o.day >= %(day_from)s")
+        params["day_from"] = day_from
+    if day_to is not None:
+        clauses.append("o.day <= %(day_to)s")
+        params["day_to"] = day_to
+    if search and search.strip():
+        clauses.append(
+            """
+            (
+                LOWER(o.id) LIKE %(q)s
+                OR LOWER(COALESCE(o.note, '')) LIKE %(q)s
+                OR EXISTS (
+                    SELECT 1 FROM operation_items oi
+                    WHERE oi.operation_id = o.id AND LOWER(oi.product_name) LIKE %(q)s
+                )
+            )
+            """
+        )
+        params["q"] = f"%{search.strip().lower()}%"
+    return " AND ".join(clauses), params
+
+
+def summarize_operation_sums(sums_by_type: dict[str, Decimal]) -> dict[str, Any]:
+    total_revenue = sums_by_type.get("SALE", Decimal("0.00"))
+    total_purchases = money(
+        sums_by_type.get("PURCHASE", Decimal("0.00"))
+        + sums_by_type.get("AUTO_PURCHASE", Decimal("0.00"))
+    )
+    total_upgrades = sums_by_type.get("UPGRADE", Decimal("0.00"))
+    total_withdrawals = sums_by_type.get("WITHDRAWAL", Decimal("0.00"))
+    total_expenses = money(total_purchases + total_upgrades)
+    return {
+        "total_revenue": float(total_revenue),
+        "total_purchases": float(total_purchases),
+        "total_upgrades": float(total_upgrades),
+        "total_withdrawals": float(total_withdrawals),
+        "total_expenses": float(total_expenses),
+        "net_result": float(money(total_revenue - total_expenses)),
+    }
+
+
 def build_full_state(
     conn: psycopg.Connection[Any],
     *,
     store_id: str | None = None,
     op_type: str | None = None,
     search: str | None = None,
+    day_from: int | None = None,
+    day_to: int | None = None,
     limit: int = 200,
 ) -> dict[str, Any]:
     session = get_active_session(conn)
@@ -113,40 +202,48 @@ def build_full_state(
             }
         )
 
-    where_clauses = ["o.session_id = %(session_id)s"]
-    params: dict[str, Any] = {"session_id": session_id, "limit": limit}
-
-    if store_id:
-        where_clauses.append("o.store_id = %(store_id)s")
-        params["store_id"] = store_id
-    if op_type:
-        where_clauses.append("o.op_type = %(op_type)s")
-        params["op_type"] = op_type
-    if search and search.strip():
-        where_clauses.append(
-            """
-            (
-                LOWER(o.id) LIKE %(q)s
-                OR LOWER(COALESCE(o.note, '')) LIKE %(q)s
-                OR EXISTS (
-                    SELECT 1 FROM operation_items oi
-                    WHERE oi.operation_id = o.id AND LOWER(oi.product_name) LIKE %(q)s
-                )
-            )
-            """
-        )
-        params["q"] = f"%{search.strip().lower()}%"
+    where_sql, params = operation_filter_sql(
+        session_id,
+        store_id=store_id,
+        op_type=op_type,
+        search=search,
+        day_from=day_from,
+        day_to=day_to,
+    )
+    list_params = {**params, "limit": limit}
+    product_names = {str(p["id"]): str(p["name"]) for p in products}
+    store_names = {str(st["id"]): str(st["name"]) for st in stores_rows}
 
     ops_rows = conn.execute(
         f"""
         SELECT o.*
         FROM operations o
-        WHERE {' AND '.join(where_clauses)}
+        WHERE {where_sql}
         ORDER BY o.day DESC, o.created_at DESC
         LIMIT %(limit)s
         """,
+        list_params,
+    ).fetchall()
+
+    matched_row = conn.execute(
+        f"SELECT COUNT(*) AS cnt FROM operations o WHERE {where_sql}",
+        params,
+    ).fetchone()
+    matched = int(matched_row["cnt"]) if matched_row else 0
+
+    sum_rows = conn.execute(
+        f"""
+        SELECT o.op_type, COALESCE(SUM(o.total_amount), 0) AS sum_amount
+        FROM operations o
+        WHERE {where_sql}
+        GROUP BY o.op_type
+        """,
         params,
     ).fetchall()
+    journal_totals = summarize_operation_sums(
+        {r["op_type"]: money(r["sum_amount"]) for r in sum_rows}
+    )
+    filters_active = bool(store_id or op_type or (search and search.strip()) or day_from or day_to)
 
     operations: list[dict[str, Any]] = []
     for op in ops_rows:
@@ -154,11 +251,14 @@ def build_full_state(
             "SELECT * FROM operation_items WHERE operation_id = %(op_id)s ORDER BY id",
             {"op_id": op["id"]},
         ).fetchall()
+        snapshot = op["snapshot"]
         operations.append(
             {
                 **dict(op),
+                "store_name": store_names.get(str(op["store_id"]), str(op["store_id"])),
                 "total_amount": float(op["total_amount"]),
                 "created_at": op["created_at"].isoformat() if op["created_at"] else None,
+                "stock_lines": stock_lines_from_snapshot(snapshot, product_names),
                 "items": [
                     {
                         **dict(i),
@@ -198,12 +298,14 @@ def build_full_state(
         cash_ok = money(session["store_cash"]) >= req["min_store_cash"]
         sales_ok = sales_count >= req["min_sales_count"]
         already_unlocked = STAGE_ORDER.get(str(session["stage"]), 1) >= STAGE_ORDER[target_key]
+        sequence_met = str(session["stage"]) == req["from_stage"]
+        can_pay = money(session["store_cash"]) >= money(req["upgrade_cost"])
         stages_info.append(
             {
                 "stage": target_key,
                 "title": req["title"],
                 "already_unlocked": already_unlocked,
-                "can_upgrade": (not already_unlocked) and cash_ok and sales_ok,
+                "can_upgrade": (not already_unlocked) and sequence_met and cash_ok and sales_ok and can_pay,
                 "requirements": {
                     "min_store_cash": float(req["min_store_cash"]),
                     "current_store_cash": float(session["store_cash"]),
@@ -212,6 +314,8 @@ def build_full_state(
                     "current_sales_count": sales_count,
                     "sales_met": sales_ok,
                     "upgrade_cost": float(req["upgrade_cost"]),
+                    "sequence_met": sequence_met,
+                    "can_pay": can_pay,
                 },
                 "unlocks": req["unlocks"],
             }
@@ -238,6 +342,17 @@ def build_full_state(
         "products": products,
         "stores": stores,
         "operations": operations,
+        "journal": {
+            "matched": matched,
+            "shown": len(operations),
+            "filters_active": filters_active,
+            **journal_totals,
+            "matches_ledger": (not filters_active)
+            and journal_totals["total_revenue"] == reconciliation["total_revenue"]
+            and journal_totals["total_purchases"] == reconciliation["total_purchases"]
+            and journal_totals["total_upgrades"] == reconciliation["total_upgrades"]
+            and journal_totals["total_withdrawals"] == reconciliation["total_withdrawals"],
+        },
         "rules": rules,
         "stages": stages_info,
         "reconciliation": reconciliation,
@@ -249,11 +364,23 @@ def get_state(
     store_id: str | None = Query(default=None),
     op_type: str | None = Query(default=None),
     search: str | None = Query(default=None),
+    day_from: int | None = Query(default=None, ge=1),
+    day_to: int | None = Query(default=None, ge=1),
     limit: int = Query(default=200, ge=1, le=1000),
 ) -> dict[str, Any]:
+    if op_type and op_type not in ALLOWED_OP_TYPES:
+        raise HTTPException(status_code=400, detail="Неизвестный тип операции")
+    if day_from is not None and day_to is not None and day_from > day_to:
+        raise HTTPException(status_code=400, detail="Начало периода позже его конца")
     with get_connection() as conn:
         return build_full_state(
-            conn, store_id=store_id, op_type=op_type, search=search, limit=limit
+            conn,
+            store_id=store_id,
+            op_type=op_type,
+            search=search,
+            day_from=day_from,
+            day_to=day_to,
+            limit=limit,
         )
 
 
@@ -268,92 +395,16 @@ def get_reconciliation() -> dict[str, Any]:
 def create_purchase(payload: PurchaseRequest) -> dict[str, Any]:
     with get_connection() as conn:
         session = get_active_session(conn)
-        session_id = int(session["id"])
-        store_cash = money(session["store_cash"])
-        owner_cash = money(session["owner_cash"])
-
-        inv = conn.execute(
-            """
-            SELECT inv.*, p.name AS product_name, s.unlocked
-            FROM store_inventory inv
-            JOIN products p ON p.id = inv.product_id
-            JOIN stores s ON s.id = inv.store_id
-            WHERE inv.store_id = %(store_id)s
-              AND inv.product_id = %(product_id)s
-              AND s.session_id = %(session_id)s
-            """,
-            {
-                "store_id": payload.store_id,
-                "product_id": payload.product_id,
-                "session_id": session_id,
-            },
-        ).fetchone()
-
-        if inv is None or not inv["unlocked"]:
-            raise HTTPException(status_code=404, detail="Магазин или товар недоступен")
-
-        buy_price = money(inv["buy_price"])
-        total_cost = money(buy_price * payload.quantity)
-
-        if store_cash < total_cost:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Недостаточно средств в кассе магазина для закупки: нужно {total_cost}, "
-                    f"доступно {store_cash}. Уменьшите партию или пополните баланс продажами."
-                ),
+        try:
+            op = purchase_goods(
+                conn,
+                session=session,
+                store_id=payload.store_id,
+                product_id=payload.product_id,
+                quantity=payload.quantity,
             )
-
-        stock_before = get_store_stock_map(conn, payload.store_id)
-        next_qty = int(inv["quantity"]) + payload.quantity
-        stock_after = dict(stock_before)
-        stock_after[payload.product_id] = next_qty
-
-        next_store_cash = money(store_cash - total_cost)
-
-        conn.execute(
-            """
-            UPDATE store_inventory
-            SET quantity = %(quantity)s
-            WHERE id = %(id)s
-            """,
-            {"quantity": next_qty, "id": inv["id"]},
-        )
-        conn.execute(
-            """
-            UPDATE game_sessions
-            SET store_cash = %(store_cash)s, updated_at = NOW()
-            WHERE id = %(session_id)s
-            """,
-            {"store_cash": next_store_cash, "session_id": session_id},
-        )
-
-        op = record_operation(
-            conn,
-            session_id=session_id,
-            store_id=payload.store_id,
-            day=int(session["current_day"]),
-            op_type="PURCHASE",
-            items=[
-                {
-                    "product_id": payload.product_id,
-                    "product_name": inv["product_name"],
-                    "quantity": payload.quantity,
-                    "unit_price": buy_price,
-                    "line_total": total_cost,
-                }
-            ],
-            total_amount=total_cost,
-            store_cash_before=store_cash,
-            store_cash_after=next_store_cash,
-            owner_cash_before=owner_cash,
-            owner_cash_after=owner_cash,
-            stock_before=stock_before,
-            stock_after=stock_after,
-            is_auto=False,
-            note="Ручная закупка партии у поставщика",
-        )
-
+        except TradeError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
         return {"operation": op, "state": build_full_state(conn)}
 
 
@@ -361,87 +412,16 @@ def create_purchase(payload: PurchaseRequest) -> dict[str, Any]:
 def create_manual_sale(payload: ManualSaleRequest) -> dict[str, Any]:
     with get_connection() as conn:
         session = get_active_session(conn)
-        session_id = int(session["id"])
-        store_cash = money(session["store_cash"])
-        owner_cash = money(session["owner_cash"])
-
-        inv = conn.execute(
-            """
-            SELECT inv.*, p.name AS product_name, s.unlocked
-            FROM store_inventory inv
-            JOIN products p ON p.id = inv.product_id
-            JOIN stores s ON s.id = inv.store_id
-            WHERE inv.store_id = %(store_id)s
-              AND inv.product_id = %(product_id)s
-              AND s.session_id = %(session_id)s
-            """,
-            {
-                "store_id": payload.store_id,
-                "product_id": payload.product_id,
-                "session_id": session_id,
-            },
-        ).fetchone()
-
-        if inv is None or not inv["unlocked"]:
-            raise HTTPException(status_code=404, detail="Магазин или товар недоступен")
-
-        current_qty = int(inv["quantity"])
-        if current_qty < payload.quantity:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Нельзя продать {payload.quantity} шт. «{inv['product_name']}»: "
-                    f"на остатке всего {current_qty} шт."
-                ),
+        try:
+            op = sell_goods(
+                conn,
+                session=session,
+                store_id=payload.store_id,
+                product_id=payload.product_id,
+                quantity=payload.quantity,
             )
-
-        sell_price = money(inv["sell_price"])
-        total_revenue = money(sell_price * payload.quantity)
-        stock_before = get_store_stock_map(conn, payload.store_id)
-        next_qty = current_qty - payload.quantity
-        stock_after = dict(stock_before)
-        stock_after[payload.product_id] = next_qty
-        next_store_cash = money(store_cash + total_revenue)
-
-        conn.execute(
-            "UPDATE store_inventory SET quantity = %(quantity)s WHERE id = %(id)s",
-            {"quantity": next_qty, "id": inv["id"]},
-        )
-        conn.execute(
-            """
-            UPDATE game_sessions
-            SET store_cash = %(store_cash)s, updated_at = NOW()
-            WHERE id = %(session_id)s
-            """,
-            {"store_cash": next_store_cash, "session_id": session_id},
-        )
-
-        op = record_operation(
-            conn,
-            session_id=session_id,
-            store_id=payload.store_id,
-            day=int(session["current_day"]),
-            op_type="SALE",
-            items=[
-                {
-                    "product_id": payload.product_id,
-                    "product_name": inv["product_name"],
-                    "quantity": payload.quantity,
-                    "unit_price": sell_price,
-                    "line_total": total_revenue,
-                }
-            ],
-            total_amount=total_revenue,
-            store_cash_before=store_cash,
-            store_cash_after=next_store_cash,
-            owner_cash_before=owner_cash,
-            owner_cash_after=owner_cash,
-            stock_before=stock_before,
-            stock_after=stock_after,
-            is_auto=False,
-            note="Ручная продажа покупателю",
-        )
-
+        except TradeError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
         return {"operation": op, "state": build_full_state(conn)}
 
 

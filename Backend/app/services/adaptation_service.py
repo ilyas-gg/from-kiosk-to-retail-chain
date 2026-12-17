@@ -17,38 +17,70 @@ def clamp_multiplier(value: Decimal, min_mult: Decimal, max_mult: Decimal) -> De
     return mult(value)
 
 
-def apply_sales_signal(
+def _window_bounds(day: int, window_days: int) -> tuple[int, int]:
+    window = max(1, window_days)
+    return day - window + 1, day
+
+
+def recompute_product_demand(
     conn: psycopg.Connection[Any],
     *,
     inventory_row: dict[str, Any],
-    sold_qty: int,
+    day: int,
     session_config: dict[str, Any],
 ) -> dict[str, Any]:
-    if sold_qty <= 0:
-        return inventory_row
-
-    batch_size = int(session_config["sales_batch_size"])
+    """Пересчитывает коэффициент по событиям окна. Прошлые операции не трогает."""
+    window_days = int(session_config["adaptation_window_days"])
+    start_day, end_day = _window_bounds(day, window_days)
     sales_step = mult(session_config["sales_step"])
+    batch_size = max(1, int(session_config["sales_batch_size"]))
+    penalty = mult(session_config["missed_sale_penalty"])
     min_mult = mult(session_config["min_multiplier"])
     max_mult = mult(session_config["max_multiplier"])
-    window_days = int(session_config["adaptation_window_days"])
 
-    current_mult = mult(inventory_row["demand_multiplier"])
-    recent_sales = int(inventory_row["recent_sales_count"]) + sold_qty
+    stats = conn.execute(
+        """
+        SELECT COALESCE(SUM(sold_qty), 0) AS sold,
+               COALESCE(SUM(missed_qty), 0) AS missed,
+               COALESCE(SUM(CASE WHEN missed_qty > 0 THEN 1 ELSE 0 END), 0) AS miss_days
+        FROM demand_events
+        WHERE session_id = %(session_id)s
+          AND store_id = %(store_id)s
+          AND product_id = %(product_id)s
+          AND day BETWEEN %(start_day)s AND %(end_day)s
+        """,
+        {
+            "session_id": inventory_row["session_id"]
+            if "session_id" in inventory_row
+            else session_config["id"],
+            "store_id": inventory_row["store_id"],
+            "product_id": inventory_row["product_id"],
+            "start_day": start_day,
+            "end_day": end_day,
+        },
+    ).fetchone()
+    assert stats is not None
 
-    steps = recent_sales // batch_size
-    remainder_sales = recent_sales % batch_size
+    sold = int(stats["sold"])
+    missed = int(stats["missed"])
+    miss_days = int(stats["miss_days"])
+    steps = sold // batch_size
+    growth = mult(sales_step * steps)
+    penalty_total = mult(penalty * miss_days)
+    raw = Decimal("1.00") + growth - penalty_total
+    next_mult = clamp_multiplier(raw, min_mult, max_mult)
 
-    next_mult = current_mult
-    reason = str(inventory_row["adaptation_reason"])
-
-    if steps > 0:
-        delta = mult(sales_step * steps)
-        next_mult = clamp_multiplier(current_mult + delta, min_mult, max_mult)
-        actual_delta = mult(next_mult - current_mult)
+    if sold == 0 and miss_days == 0:
         reason = (
-            f"Рост спроса +{actual_delta} (за {steps * batch_size} продаж, "
-            f"окно {window_days} дн.)"
+            f"Базовый коэффициент 1.00: в окне {window_days} дн. "
+            f"(дни {start_day}–{end_day}) нет продаж и дефицита."
+        )
+    else:
+        reason = (
+            f"Окно {window_days} дн. ({start_day}–{end_day}): продано {sold} шт. "
+            f"→ +{growth} ({steps}×{sales_step} за каждые {batch_size} шт.); "
+            f"дней с дефицитом {miss_days} (упущено {missed} шт.) → −{penalty_total}. "
+            f"Итог ×{next_mult}. На уже проведённые операции не влияет."
         )
 
     updated = conn.execute(
@@ -56,49 +88,6 @@ def apply_sales_signal(
         UPDATE store_inventory
         SET demand_multiplier = %(demand_multiplier)s,
             recent_sales_count = %(recent_sales_count)s,
-            adaptation_reason = %(adaptation_reason)s
-        WHERE id = %(id)s
-        RETURNING *
-        """,
-        {
-            "id": inventory_row["id"],
-            "demand_multiplier": next_mult,
-            "recent_sales_count": remainder_sales,
-            "adaptation_reason": reason,
-        },
-    ).fetchone()
-    assert updated is not None
-    return dict(updated)
-
-
-def apply_missed_sale_signal(
-    conn: psycopg.Connection[Any],
-    *,
-    inventory_row: dict[str, Any],
-    missed_qty: int,
-    session_config: dict[str, Any],
-) -> dict[str, Any]:
-    if missed_qty <= 0:
-        return inventory_row
-
-    penalty = mult(session_config["missed_sale_penalty"])
-    min_mult = mult(session_config["min_multiplier"])
-    max_mult = mult(session_config["max_multiplier"])
-
-    current_mult = mult(inventory_row["demand_multiplier"])
-    next_missed = int(inventory_row["missed_sales_count"]) + missed_qty
-    next_mult = clamp_multiplier(current_mult - penalty, min_mult, max_mult)
-    actual_delta = mult(next_mult - current_mult)
-
-    reason = (
-        f"Снижение спроса {actual_delta} из-за дефицита при обращении "
-        f"(всего упущено: {next_missed} шт.)"
-    )
-
-    updated = conn.execute(
-        """
-        UPDATE store_inventory
-        SET demand_multiplier = %(demand_multiplier)s,
             missed_sales_count = %(missed_sales_count)s,
             adaptation_reason = %(adaptation_reason)s
         WHERE id = %(id)s
@@ -107,7 +96,8 @@ def apply_missed_sale_signal(
         {
             "id": inventory_row["id"],
             "demand_multiplier": next_mult,
-            "missed_sales_count": next_missed,
+            "recent_sales_count": sold,
+            "missed_sales_count": missed,
             "adaptation_reason": reason,
         },
     ).fetchone()
@@ -115,19 +105,60 @@ def apply_missed_sale_signal(
     return dict(updated)
 
 
+def record_demand_and_adapt(
+    conn: psycopg.Connection[Any],
+    *,
+    inventory_row: dict[str, Any],
+    day: int,
+    sold_qty: int,
+    missed_qty: int,
+    session_config: dict[str, Any],
+) -> dict[str, Any]:
+    """Запоминает сигнал дня и сразу обновляет коэффициент для следующих дней."""
+    if sold_qty <= 0 and missed_qty <= 0:
+        return inventory_row
+
+    session_id = int(session_config["id"])
+    conn.execute(
+        """
+        INSERT INTO demand_events (
+            session_id, store_id, product_id, day, sold_qty, missed_qty
+        )
+        VALUES (
+            %(session_id)s, %(store_id)s, %(product_id)s, %(day)s, %(sold_qty)s, %(missed_qty)s
+        )
+        """,
+        {
+            "session_id": session_id,
+            "store_id": inventory_row["store_id"],
+            "product_id": inventory_row["product_id"],
+            "day": day,
+            "sold_qty": max(0, sold_qty),
+            "missed_qty": max(0, missed_qty),
+        },
+    )
+    row = dict(inventory_row)
+    row["session_id"] = session_id
+    return recompute_product_demand(conn, inventory_row=row, day=day, session_config=session_config)
+
+
 def reset_adaptation_parameters(
     conn: psycopg.Connection[Any],
     *,
     session_id: int,
 ) -> int:
-    """Сбрасывает коэффициенты и счётчики адаптации к базовым без изменения прошлых операций."""
+    """Сбрасывает коэффициенты. Журнал операций остаётся как был."""
+    conn.execute(
+        "DELETE FROM demand_events WHERE session_id = %(session_id)s",
+        {"session_id": session_id},
+    )
     cursor = conn.execute(
         """
         UPDATE store_inventory
         SET demand_multiplier = 1.00,
             recent_sales_count = 0,
             missed_sales_count = 0,
-            adaptation_reason = 'Базовый коэффициент 1.00 (параметры сброшены)'
+            adaptation_reason = 'Базовый коэффициент 1.00 (коэффициенты сброшены, операции не изменены)'
         WHERE store_id IN (
             SELECT id FROM stores WHERE session_id = %(session_id)s
         )

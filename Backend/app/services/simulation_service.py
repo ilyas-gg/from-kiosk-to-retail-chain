@@ -4,9 +4,9 @@ from typing import Any
 import psycopg
 
 from app.services.adaptation_service import (
-    apply_missed_sale_signal,
-    apply_sales_signal,
     mult,
+    recompute_product_demand,
+    record_demand_and_adapt,
 )
 from app.services.automation_service import run_automation_rules
 from app.services.ledger_service import (
@@ -86,21 +86,28 @@ def simulate_days(
                 if not is_product_available_for_stage(str(inv["unlocked_at_stage"]), current_stage):
                     continue
 
-                base_demand = int(inv["base_demand"])
-                demand_mult = mult(inv["demand_multiplier"])
+                # Утром окно сдвигается: вчерашние сигналы ещё влияют, сегодняшних ещё нет.
+                inv_state = recompute_product_demand(
+                    conn,
+                    inventory_row=dict(inv),
+                    day=current_day,
+                    session_config=session,
+                )
+
+                base_demand = int(inv_state["base_demand"])
+                demand_mult = mult(inv_state["demand_multiplier"])
                 # Небольшой случайный разброс потока покупателей вокруг адаптированного спроса
                 jitter = Decimal(str(rng.uniform(0.7, 1.3)))
                 raw_desired = Decimal(base_demand) * demand_mult * jitter
                 desired_qty = max(1, int(raw_desired.quantize(Decimal("1"))))
 
-                current_qty = int(inv["quantity"])
+                current_qty = int(inv_state["quantity"])
                 sold_qty = min(current_qty, desired_qty)
                 missed_qty = max(0, desired_qty - sold_qty)
-
-                inv_state = dict(inv)
+                missed_demand_total += missed_qty
 
                 if sold_qty > 0:
-                    sell_price = money(inv["sell_price"])
+                    sell_price = money(inv_state["sell_price"])
                     line_total = money(sell_price * sold_qty)
                     day_revenue = money(day_revenue + line_total)
                     next_qty = current_qty - sold_qty
@@ -111,36 +118,30 @@ def simulate_days(
                         SET quantity = %(quantity)s
                         WHERE id = %(id)s
                         """,
-                        {"quantity": next_qty, "id": inv["id"]},
+                        {"quantity": next_qty, "id": inv_state["id"]},
                     )
-                    stock_after[inv["product_id"]] = next_qty
+                    stock_after[inv_state["product_id"]] = next_qty
                     inv_state["quantity"] = next_qty
 
                     sold_items.append(
                         {
-                            "product_id": inv["product_id"],
-                            "product_name": inv["product_name"],
+                            "product_id": inv_state["product_id"],
+                            "product_name": inv_state["product_name"],
                             "quantity": sold_qty,
                             "unit_price": sell_price,
                             "line_total": line_total,
                         }
                     )
 
-                    inv_state = apply_sales_signal(
-                        conn,
-                        inventory_row=inv_state,
-                        sold_qty=sold_qty,
-                        session_config=session,
-                    )
-
-                if missed_qty > 0:
-                    missed_demand_total += missed_qty
-                    apply_missed_sale_signal(
-                        conn,
-                        inventory_row=inv_state,
-                        missed_qty=missed_qty,
-                        session_config=session,
-                    )
+                # Коэффициент после этого вызова изменит спрос следующих дней, не этот чек.
+                record_demand_and_adapt(
+                    conn,
+                    inventory_row=inv_state,
+                    day=current_day,
+                    sold_qty=sold_qty,
+                    missed_qty=missed_qty,
+                    session_config=session,
+                )
 
             if sold_items and day_revenue > Decimal("0.00"):
                 cash_before = store_cash

@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS game_sessions (
     initial_store_cash NUMERIC(12, 2) NOT NULL DEFAULT 10000.00 CHECK (initial_store_cash >= 0),
     store_cash NUMERIC(12, 2) NOT NULL DEFAULT 10000.00 CHECK (store_cash >= 0),
     owner_cash NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (owner_cash >= 0),
-    adaptation_window_days INTEGER NOT NULL DEFAULT 3,
+    adaptation_window_days INTEGER NOT NULL DEFAULT 7,
     sales_step NUMERIC(6, 2) NOT NULL DEFAULT 0.05,
     sales_batch_size INTEGER NOT NULL DEFAULT 5,
     missed_sale_penalty NUMERIC(6, 2) NOT NULL DEFAULT 0.10,
@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS operations (
     store_id VARCHAR(64) NOT NULL REFERENCES stores(id),
     day INTEGER NOT NULL CHECK (day >= 1),
     op_type VARCHAR(24) NOT NULL CHECK (
-        op_type IN ('PURCHASE', 'AUTO_PURCHASE', 'SALE', 'WITHDRAWAL', 'UPGRADE')
+        op_type IN ('OPENING', 'PURCHASE', 'AUTO_PURCHASE', 'SALE', 'WITHDRAWAL', 'UPGRADE')
     ),
     is_auto BOOLEAN NOT NULL DEFAULT FALSE,
     note TEXT,
@@ -83,6 +83,25 @@ CREATE TABLE IF NOT EXISTS automation_rules (
     last_summary TEXT
 );
 
+CREATE TABLE IF NOT EXISTS demand_events (
+    id SERIAL PRIMARY KEY,
+    session_id INTEGER NOT NULL REFERENCES game_sessions(id) ON DELETE CASCADE,
+    store_id VARCHAR(64) NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    product_id VARCHAR(64) NOT NULL REFERENCES products(id),
+    day INTEGER NOT NULL CHECK (day >= 1),
+    sold_qty INTEGER NOT NULL DEFAULT 0 CHECK (sold_qty >= 0),
+    missed_qty INTEGER NOT NULL DEFAULT 0 CHECK (missed_qty >= 0)
+);
+
 CREATE INDEX IF NOT EXISTS idx_operations_session_day ON operations(session_id, day DESC);
 CREATE INDEX IF NOT EXISTS idx_operations_store_type ON operations(store_id, op_type);
 CREATE INDEX IF NOT EXISTS idx_inventory_store ON store_inventory(store_id);
+CREATE INDEX IF NOT EXISTS idx_demand_events_window
+    ON demand_events(session_id, store_id, product_id, day);
+
+-- CREATE TABLE не обновляет уже созданное ограничение, поэтому правило типов
+-- приводится явно при каждом запуске.
+ALTER TABLE operations DROP CONSTRAINT IF EXISTS operations_op_type_check;
+ALTER TABLE operations ADD CONSTRAINT operations_op_type_check CHECK (
+    op_type IN ('OPENING', 'PURCHASE', 'AUTO_PURCHASE', 'SALE', 'WITHDRAWAL', 'UPGRADE')
+);

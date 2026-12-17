@@ -6,6 +6,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from app.core.config import BACKEND_DIR, get_settings
+from app.services.ledger_service import get_store_stock_map, record_operation
 
 SCHEMA_PATH = BACKEND_DIR / "sql" / "schema.sql"
 
@@ -107,9 +108,10 @@ def create_initial_session(conn: psycopg.Connection[Any]) -> int:
     row = conn.execute(
         """
         INSERT INTO game_sessions (
-            current_day, stage, initial_store_cash, store_cash, owner_cash
+            current_day, stage, initial_store_cash, store_cash, owner_cash,
+            adaptation_window_days
         )
-        VALUES (1, 'kiosk', %(cash)s, %(cash)s, 0.00)
+        VALUES (1, 'kiosk', %(cash)s, %(cash)s, 0.00, 7)
         RETURNING id
         """,
         {"cash": initial_cash},
@@ -174,6 +176,38 @@ def create_initial_session(conn: psycopg.Connection[Any]) -> int:
                 "sell_price": prod["default_sell_price"],
             },
         )
+
+    kiosk_id = f"store_kiosk_{session_id}"
+    stock_after = get_store_stock_map(conn, kiosk_id)
+    stock_before = {product_id: 0 for product_id in stock_after}
+    opening_items = [
+        {
+            "product_id": prod["id"],
+            "product_name": prod["name"],
+            "quantity": INITIAL_KIOSK_STOCK[prod["id"]],
+            "unit_price": Decimal("0.00"),
+            "line_total": Decimal("0.00"),
+        }
+        for prod in STARTER_PRODUCTS
+        if INITIAL_KIOSK_STOCK.get(prod["id"], 0) > 0
+    ]
+    record_operation(
+        conn,
+        session_id=session_id,
+        store_id=kiosk_id,
+        day=1,
+        op_type="OPENING",
+        items=opening_items,
+        total_amount=Decimal("0.00"),
+        store_cash_before=initial_cash,
+        store_cash_after=initial_cash,
+        owner_cash_before=Decimal("0.00"),
+        owner_cash_after=Decimal("0.00"),
+        stock_before=stock_before,
+        stock_after=stock_after,
+        is_auto=False,
+        note="Стартовые остатки ларька. Деньги кассы не меняются: товар уже был на полке.",
+    )
 
     return session_id
 
